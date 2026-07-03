@@ -1,29 +1,11 @@
 class Employee:
-    def __init__(self, employee_id, name, email, department, salary):
+    def __init__(self, employee_id, name, email, department, salary, created_at=None):
         self.employee_id = employee_id
         self.name = name
         self.email = email
         self.department = department
         self.salary = salary
-
-    def to_dict(self):
-        return {
-            "employee_id": self.employee_id,
-            "name": self.name,
-            "email": self.email,
-            "department": self.department,
-            "salary": self.salary,
-        }
-
-    @classmethod
-    def from_dict(cls, data):
-        return cls(
-            data["employee_id"],
-            data["name"],
-            data["email"],
-            data["department"],
-            data["salary"],
-        )
+        self.created_at = created_at
 
     def __str__(self):
         return (

@@ -12,3 +12,15 @@ class EmployeeNotFoundError(EmployeeManagementError):
 
 class StorageError(EmployeeManagementError):
     pass
+
+
+class DatabaseConnectionError(EmployeeManagementError):
+    pass
+
+
+class DatabaseQueryError(EmployeeManagementError):
+    pass
+
+
+class DuplicateEmployeeError(EmployeeManagementError):
+    pass

@@ -1,10 +1,15 @@
 import csv
-import json
-from json import JSONDecodeError
 
-from config import DATA_DIR, EMPLOYEE_DATA_FILE, EXPORT_DIR, EXPORT_FILE
+from mysql.connector import Error, IntegrityError
+
+from config import EXPORT_DIR, EXPORT_FILE
+from database.db_connection import DatabaseConnection
 from models.employee import Employee
-from utils.exceptions import EmployeeNotFoundError, StorageError, ValidationError
+from utils.exceptions import (
+    DatabaseQueryError,
+    DuplicateEmployeeError,
+    EmployeeNotFoundError,
+)
 from utils.logger import setup_logger
 from utils.validators import (
     validate_department,
@@ -17,51 +22,27 @@ from utils.validators import (
 
 class EmployeeService:
     def __init__(self):
+        self.connection = DatabaseConnection.get_connection()
         self.logger = setup_logger()
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-        self.employees = self._load_employees()
 
-    def _load_employees(self):
-        if not EMPLOYEE_DATA_FILE.exists():
-            self._save_raw_data([])
-            return []
-
-        try:
-            with open(EMPLOYEE_DATA_FILE, "r", encoding="utf-8") as file:
-                data = json.load(file)
-        except JSONDecodeError:
-            self.logger.error("Missing or corrupted employees.json")
-            self._save_raw_data([])
-            return []
-        except OSError as error:
-            raise StorageError("Unable to read employee data.") from error
-
-        if not isinstance(data, list):
-            self._save_raw_data([])
-            return []
-
-        employees = []
-        for item in data:
-            try:
-                employees.append(Employee.from_dict(item))
-            except (KeyError, TypeError):
-                self.logger.warning("Skipped invalid employee record")
-
-        return employees
-
-    def _save_raw_data(self, data):
-        with open(EMPLOYEE_DATA_FILE, "w", encoding="utf-8") as file:
-            json.dump(data, file, indent=4)
-
-    def _save_employees(self):
-        try:
-            self._save_raw_data([employee.to_dict() for employee in self.employees])
-        except OSError as error:
-            raise StorageError("Unable to save employee data.") from error
+    def _row_to_employee(self, row):
+        return Employee(
+            row["employee_id"],
+            row["employee_name"],
+            row["email"],
+            row["department"],
+            float(row["salary"]),
+            row.get("created_at"),
+        )
 
     def add_employee(self, employee_id, name, email, department, salary):
-        employee = Employee(
+        query = """
+            INSERT INTO employees
+            (employee_id, employee_name, email, department, salary)
+            VALUES (%s, %s, %s, %s, %s)
+        """
+
+        values = (
             validate_employee_id(employee_id),
             validate_name(name),
             validate_email(email),
@@ -69,150 +50,225 @@ class EmployeeService:
             validate_salary(salary),
         )
 
-        if self.get_employee_by_id(employee.employee_id, raise_error=False):
-            raise ValidationError("Employee ID already exists.")
+        try:
+            cursor = self.connection.cursor()
+            cursor.execute(query, values)
+            self.connection.commit()
+            cursor.close()
+            self.logger.info("Employee Added")
+            return True
 
-        self.employees.append(employee)
-        self._save_employees()
-        self.logger.info("Employee Added")
-        return employee
-
-    def get_employee_by_id(self, employee_id, raise_error=True):
-        employee_id = validate_employee_id(employee_id)
-
-        for employee in self.employees:
-            if employee.employee_id == employee_id:
-                return employee
-
-        if raise_error:
-            raise EmployeeNotFoundError("Employee not found.")
-
-        return None
+        except IntegrityError as error:
+            raise DuplicateEmployeeError("Employee ID or email already exists.") from error
+        except Error as error:
+            raise DatabaseQueryError("Unable to add employee.") from error
 
     def get_all_employees(self):
-        return self.employees
+        query = "SELECT * FROM employees"
 
-    def update_employee(self, employee_id, name=None, email=None, department=None, salary=None):
-        employee = self.get_employee_by_id(employee_id)
+        try:
+            cursor = self.connection.cursor(dictionary=True)
+            cursor.execute(query)
+            rows = cursor.fetchall()
+            cursor.close()
+            return [self._row_to_employee(row) for row in rows]
 
-        if name:
-            employee.name = validate_name(name)
-        if email:
-            employee.email = validate_email(email)
-        if department:
-            employee.department = validate_department(department)
-        if salary:
-            employee.salary = validate_salary(salary)
+        except Error as error:
+            raise DatabaseQueryError("Unable to fetch employees.") from error
 
-        self._save_employees()
-        self.logger.info("Employee Updated")
-        return employee
+    def get_employee_by_id(self, employee_id):
+        query = "SELECT * FROM employees WHERE employee_id = %s"
 
-    def delete_employee(self, employee_id):
-        employee = self.get_employee_by_id(employee_id)
-        self.employees.remove(employee)
-        self._save_employees()
-        self.logger.info("Employee Deleted")
-        return employee
+        try:
+            cursor = self.connection.cursor(dictionary=True)
+            cursor.execute(query, (validate_employee_id(employee_id),))
+            row = cursor.fetchone()
+            cursor.close()
 
-    def search_by_email(self, email):
-        email = email.strip().lower()
-        self.logger.info("Search Performed")
+            if not row:
+                raise EmployeeNotFoundError("Employee not found.")
 
-        for employee in self.employees:
-            if employee.email.lower() == email:
-                return employee
+            return self._row_to_employee(row)
 
-        return None
+        except EmployeeNotFoundError:
+            raise
+        except Error as error:
+            raise DatabaseQueryError("Unable to search employee.") from error
 
     def search_by_name(self, name):
-        name = name.strip().lower()
-        self.logger.info("Search Performed")
-        return [employee for employee in self.employees if name in employee.name.lower()]
+        query = "SELECT * FROM employees WHERE employee_name LIKE %s"
+
+        try:
+            cursor = self.connection.cursor(dictionary=True)
+            cursor.execute(query, (f"%{name.strip()}%",))
+            rows = cursor.fetchall()
+            cursor.close()
+            self.logger.info("Search Performed")
+            return [self._row_to_employee(row) for row in rows]
+
+        except Error as error:
+            raise DatabaseQueryError("Unable to search employees by name.") from error
+
+    def search_by_email(self, email):
+        query = "SELECT * FROM employees WHERE email = %s"
+
+        try:
+            cursor = self.connection.cursor(dictionary=True)
+            cursor.execute(query, (validate_email(email),))
+            row = cursor.fetchone()
+            cursor.close()
+            self.logger.info("Search Performed")
+            return self._row_to_employee(row) if row else None
+
+        except Error as error:
+            raise DatabaseQueryError("Unable to search employee by email.") from error
 
     def search_by_department(self, department):
-        department = department.strip().lower()
-        self.logger.info("Search Performed")
-        return [
-            employee
-            for employee in self.employees
-            if employee.department.lower() == department
-        ]
+        query = "SELECT * FROM employees WHERE department = %s"
 
-    def filter_by_salary_range(self, minimum_salary, maximum_salary):
-        minimum_salary = validate_salary(minimum_salary)
-        maximum_salary = validate_salary(maximum_salary)
+        try:
+            cursor = self.connection.cursor(dictionary=True)
+            cursor.execute(query, (validate_department(department),))
+            rows = cursor.fetchall()
+            cursor.close()
+            self.logger.info("Search Performed")
+            return [self._row_to_employee(row) for row in rows]
 
-        if minimum_salary > maximum_salary:
-            raise ValidationError("Minimum salary cannot be greater than maximum salary.")
+        except Error as error:
+            raise DatabaseQueryError("Unable to search employees by department.") from error
 
-        self.logger.info("Search Performed")
-        return [
-            employee
-            for employee in self.employees
-            if minimum_salary <= employee.salary <= maximum_salary
-        ]
+    def update_employee(self, employee_id, name, email, department, salary):
+        self.get_employee_by_id(employee_id)
 
-    def sort_employees(self, sort_by, descending=False):
-        fields = {
-            "id": "employee_id",
-            "name": "name",
-            "salary": "salary",
-        }
+        query = """
+            UPDATE employees
+            SET employee_name = %s,
+                email = %s,
+                department = %s,
+                salary = %s
+            WHERE employee_id = %s
+        """
 
-        if sort_by not in fields:
-            raise ValidationError("Invalid sorting option.")
-
-        return sorted(
-            self.employees,
-            key=lambda employee: getattr(employee, fields[sort_by]),
-            reverse=descending,
+        values = (
+            validate_name(name),
+            validate_email(email),
+            validate_department(department),
+            validate_salary(salary),
+            validate_employee_id(employee_id),
         )
 
+        try:
+            cursor = self.connection.cursor()
+            cursor.execute(query, values)
+            self.connection.commit()
+            cursor.close()
+            self.logger.info("Employee Updated")
+            return True
+
+        except IntegrityError as error:
+            raise DuplicateEmployeeError("Email already exists.") from error
+        except Error as error:
+            raise DatabaseQueryError("Unable to update employee.") from error
+
+    def delete_employee(self, employee_id):
+        self.get_employee_by_id(employee_id)
+
+        query = "DELETE FROM employees WHERE employee_id = %s"
+
+        try:
+            cursor = self.connection.cursor()
+            cursor.execute(query, (validate_employee_id(employee_id),))
+            self.connection.commit()
+            cursor.close()
+            self.logger.info("Employee Deleted")
+            return True
+
+        except Error as error:
+            raise DatabaseQueryError("Unable to delete employee.") from error
+
+    def sort_by_salary(self, descending=False):
+        order = "DESC" if descending else "ASC"
+        query = f"SELECT * FROM employees ORDER BY salary {order}"
+
+        try:
+            cursor = self.connection.cursor(dictionary=True)
+            cursor.execute(query)
+            rows = cursor.fetchall()
+            cursor.close()
+            return [self._row_to_employee(row) for row in rows]
+
+        except Error as error:
+            raise DatabaseQueryError("Unable to sort employees.") from error
+
     def group_by_department(self):
+        employees = self.get_all_employees()
         departments = {}
 
-        for employee in self.employees:
+        for employee in employees:
             departments.setdefault(employee.department, []).append(employee)
 
         return departments
 
     def get_dashboard_statistics(self):
-        salaries = [employee.salary for employee in self.employees]
+        try:
+            cursor = self.connection.cursor(dictionary=True)
 
-        if not salaries:
-            return {
-                "total_employees": 0,
-                "total_salary_expense": 0,
-                "highest_salary": 0,
-                "lowest_salary": 0,
-                "average_salary": 0,
-                "employees_per_department": {},
+            cursor.execute("""
+                SELECT
+                    COUNT(*) AS total_employees,
+                    COALESCE(SUM(salary), 0) AS total_salary_expense,
+                    COALESCE(MAX(salary), 0) AS highest_salary,
+                    COALESCE(MIN(salary), 0) AS lowest_salary,
+                    COALESCE(AVG(salary), 0) AS average_salary
+                FROM employees
+            """)
+            stats = cursor.fetchone()
+
+            cursor.execute("""
+                SELECT department, COUNT(*) AS employee_count
+                FROM employees
+                GROUP BY department
+            """)
+            department_rows = cursor.fetchall()
+            cursor.close()
+
+            stats["employees_per_department"] = {
+                row["department"]: row["employee_count"]
+                for row in department_rows
             }
 
-        return {
-            "total_employees": len(self.employees),
-            "total_salary_expense": sum(salaries),
-            "highest_salary": max(salaries),
-            "lowest_salary": min(salaries),
-            "average_salary": sum(salaries) / len(salaries),
-            "employees_per_department": {
-                department: len(employees)
-                for department, employees in self.group_by_department().items()
-            },
-        }
+            return stats
+
+        except Error as error:
+            raise DatabaseQueryError("Unable to generate dashboard.") from error
 
     def export_to_csv(self):
         EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        employees = self.get_all_employees()
 
-        with open(EXPORT_FILE, "w", newline="", encoding="utf-8") as file:
-            writer = csv.DictWriter(
-                file,
-                fieldnames=["employee_id", "name", "email", "department", "salary"],
-            )
-            writer.writeheader()
+        try:
+            with open(EXPORT_FILE, "w", newline="", encoding="utf-8") as file:
+                writer = csv.writer(file)
+                writer.writerow([
+                    "employee_id",
+                    "employee_name",
+                    "email",
+                    "department",
+                    "salary",
+                    "created_at",
+                ])
 
-            for employee in self.employees:
-                writer.writerow(employee.to_dict())
+                for employee in employees:
+                    writer.writerow([
+                        employee.employee_id,
+                        employee.name,
+                        employee.email,
+                        employee.department,
+                        employee.salary,
+                        employee.created_at,
+                    ])
 
-        return EXPORT_FILE
+            return EXPORT_FILE
+
+        except OSError as error:
+            raise DatabaseQueryError("Unable to export employee data.") from error
